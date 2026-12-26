@@ -1,0 +1,474 @@
+= Лабораторная работа № 2: Процедурное и объектно-ориентированное управление GPIO в среде IAR EWARM
+:toc: left
+:toclevels: 3dir
+:icons: font
+:author: Шидаков В.Р., КЭ-413
+
+== 1. Введение
+
+Цель работы — освоить управление периферией микроконтроллера STM32F411RE:
+сначала написать процедурный код с режимами «ёлочка» и «шахматка», а затем
+переработать его в объектно-ориентированную архитектуру с UML-описанием,
+интерфейсами и шаблонами C++. Работа выполняется в среде
+**IAR Embedded Workbench for Arm** (версия 9.10.2) на плате
+**STM32F411RE (Nucleo-F411RE)**.
+
+В ходе работы нужно:
+
+1. Реализовать процедурные режимы «ёлочка» и «шахматка» с прямым обращением
+   к регистрам GPIO.
+2. Объединить оба режима так, чтобы они сменяли друг друга примерно каждые
+   5 секунд.
+3. Спроектировать ООП-архитектуру (UML-диаграмма, интерфейсы `IPin` и `ILed`,
+   шаблонный класс `Pin`, класс `Led`, адаптеры портов).
+4. Переписать `main()` так, чтобы логика не зависела от конкретных номеров
+   портов и выводов.
+
+== 2. Теоретические основы
+
+=== 2.1. Стенд и подключение светодиодов
+
+Тактирование ядра — от внутреннего RC-генератора **HSI 16 МГц**.
+К выводам GPIO подключены четыре светодиода:
+
+1. `PA5` — встроенный светодиод LD2 на плате Nucleo;
+2. `PC5` — светодиод на макетной части стенда;
+3. `PC8` — светодиод на макетной части стенда;
+4. `PC9` — светодиод на макетной части стенда.
+
+Активный уровень — **высокий**: светодиод горит, когда на выводе установлена
+логическая 1 (`ODR = 1`).
+
+=== 2.2. Процедурный подход и его ограничения
+
+В процедурном варианте `main()` напрямую работает с регистрами конкретных
+портов (`GPIOA`, `GPIOC`) и номеров выводов (`MODER5`, `ODR8` и т.д.).
+Это просто и наглядно для небольшой задачи, но при изменении количества
+светодиодов или назначения пинов приходится переписывать основной код.
+Логика оказывается жёстко связана с аппаратной конфигурацией.
+
+=== 2.3. Объектно-ориентированный подход, SOLID и шаблоны C++
+
+Чтобы убрать эту зависимость, вводятся абстракции:
+
+1. `IPin` — интерфейс физического вывода (`Set()`, `Reset()`, `Toggle()`).
+2. `ILed` — интерфейс светодиода (`Light()`, `PutOut()`, `Toggle()`).
+3. `Pin<TPort, pinNum>` — шаблонный класс, реализующий `IPin` для заданного
+   порта и номера вывода.
+4. `Led` — класс, реализующий `ILed` и хранящий ссылку на `IPin&`.
+
+Класс `Led` не знает, к какому порту подключён светодиод, — он работает
+только с интерфейсом `IPin`. Это соответствует принципу инверсии
+зависимостей (Dependency Inversion из SOLID).
+
+При формировании маски вывода используется 32-битный тип
+`std::uint32_t(1U) << pinNum`: если применить `uint8_t`, произойдёт
+целочисленное продвижение (integer promotion) до `int`, и старшие биты
+(например, для `PC8` и `PC9`) могут быть потеряны при обратном приведении.
+
+== 3. Практическая реализация
+
+=== 3.1. Задание 1. Процедурные режимы «ёлочка» и «шахматка»
+
+Сначала реализован режим «ёлочка»: светодиоды `PA5`, `PC5`, `PC9`, `PC8`
+включаются поочерёдно, а затем поочерёдно гасятся.
+
+[source, cpp]
+----
+#include "rccregisters.hpp"
+#include "gpioaregisters.hpp"
+#include "gpiocregisters.hpp"
+
+std::uint32_t SystemCoreClock = 16'000'000U;
+
+extern "C" int __low_level_init(void)
+{
+  RCC::CR::HSION::On::Set();
+  while (RCC::CR::HSIRDY::NotReady::IsSet()) { }
+
+  RCC::CFGR::SW::Hsi::Set();
+  while (!RCC::CFGR::SWS::Hsi::IsSet()) { }
+
+  RCC::APB2ENR::SYSCFGEN::Enable::Set();
+  return 1;
+}
+
+void delay(int cycles)
+{
+  for (int i = 0; i < cycles; ++i)
+  {
+    asm volatile("");
+  }
+}
+
+int main()
+{
+  RCC::AHB1ENR::GPIOAEN::Enable::Set();
+  RCC::AHB1ENR::GPIOCEN::Enable::Set();
+
+  GPIOA::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER8::Output::Set();
+  GPIOC::MODER::MODER9::Output::Set();
+
+  for (;;)
+  {
+    GPIOA::ODR::ODR5::High::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR5::High::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR9::High::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR8::High::Set();
+    delay(1000000);
+
+    GPIOA::ODR::ODR5::Low::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR5::Low::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR9::Low::Set();
+    delay(1000000);
+    GPIOC::ODR::ODR8::Low::Set();
+    delay(1000000);
+  }
+}
+----
+
+Затем реализован режим «шахматка»: одновременно зажигаются `PA5` и `PC8`,
+затем одновременно `PC5` и `PC9`, после чего они так же одновременно
+гасятся.
+
+[source, cpp]
+----
+int main()
+{
+  RCC::AHB1ENR::GPIOAEN::Enable::Set();
+  RCC::AHB1ENR::GPIOCEN::Enable::Set();
+
+  GPIOA::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER8::Output::Set();
+  GPIOC::MODER::MODER9::Output::Set();
+
+  for (;;)
+  {
+    GPIOA::ODR::ODR5::High::Set();
+    GPIOC::ODR::ODR8::High::Set();
+    delay(1000000);
+
+    GPIOA::ODR::ODR5::Low::Set();
+    GPIOC::ODR::ODR8::Low::Set();
+    delay(1000000);
+
+    GPIOC::ODR::ODR5::High::Set();
+    GPIOC::ODR::ODR9::High::Set();
+    delay(1000000);
+
+    GPIOC::ODR::ODR5::Low::Set();
+    GPIOC::ODR::ODR9::Low::Set();
+    delay(1000000);
+  }
+}
+----
+
+=== 3.2. Задание 2. Чередование двух режимов
+
+Требовалось объединить оба режима так, чтобы они сменяли друг друга
+примерно через 5 секунд. Точность до миллисекунд не задавалась, поэтому
+задержки подбирались эмпирически: базовый `delay(1000000)` при 16 МГц
+занимает примерно 1 секунду.
+
+1. Для «ёлочки» полный цикл включает 8 задержек; чтобы уложиться в ~5 секунд,
+   задержка уменьшена до `625000` (8 × 625000 = 5 000 000).
+2. Для «шахматки» полный цикл включает 4 задержки; чтобы уложиться в ~5 секунд,
+   задержка увеличена до `1250000` (4 × 1250000 = 5 000 000).
+
+[source, cpp]
+----
+int main(void)
+{
+  RCC::AHB1ENR::GPIOAEN::Enable::Set();
+  RCC::AHB1ENR::GPIOCEN::Enable::Set();
+
+  GPIOA::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER8::Output::Set();
+  GPIOC::MODER::MODER9::Output::Set();
+
+  while (1)
+  {
+    // Режим «ёлочка» (~5 секунд)
+    for (int count = 0; count < 1; ++count)
+    {
+      GPIOA::ODR::ODR5::High::Set();
+      delay(625000);
+      GPIOC::ODR::ODR5::High::Set();
+      delay(625000);
+      GPIOC::ODR::ODR9::High::Set();
+      delay(625000);
+      GPIOC::ODR::ODR8::High::Set();
+      delay(625000);
+
+      GPIOA::ODR::ODR5::Low::Set();
+      delay(625000);
+      GPIOC::ODR::ODR5::Low::Set();
+      delay(625000);
+      GPIOC::ODR::ODR9::Low::Set();
+      delay(625000);
+      GPIOC::ODR::ODR8::Low::Set();
+      delay(625000);
+    }
+
+    // Режим «шахматка» (~5 секунд)
+    for (int count = 0; count < 1; ++count)
+    {
+      GPIOA::ODR::ODR5::High::Set();
+      GPIOC::ODR::ODR8::High::Set();
+      delay(1250000);
+
+      GPIOA::ODR::ODR5::Low::Set();
+      GPIOC::ODR::ODR8::Low::Set();
+      delay(1250000);
+
+      GPIOC::ODR::ODR5::High::Set();
+      GPIOC::ODR::ODR9::High::Set();
+      delay(1250000);
+
+      GPIOC::ODR::ODR5::Low::Set();
+      GPIOC::ODR::ODR9::Low::Set();
+      delay(1250000);
+    }
+  }
+}
+----
+
+=== 3.3. Задание 3. Проектирование ООП-архитектуры
+
+В рабочем пространстве IAR созданы две папки: `Contracts` (интерфейсы)
+и `Implementation` (конкретные классы). Архитектура описана UML-диаграммой:
+
+[plantuml, uml-led-architecture, svg]
+----
+@startuml
+skinparam classAttributeIconSize 0
+
+interface IPin {
+    + Set()
+    + Reset()
+    + Toggle()
+}
+
+class Pin<T, num> {
+    + Set()
+    + Reset()
+    + Toggle()
+}
+
+interface ILed {
+    + Light()
+    + PutOut()
+    + Toggle()
+}
+
+class Led {
+    - pin : IPin&
+    + Led(IPin& pin)
+    + Light()
+    + PutOut()
+    + Toggle()
+}
+
+Pin ..|> IPin : реализует
+Led ..|> ILed : реализует
+Led o--> IPin : использует
+@enduml
+----
+
+Интерфейс `IPin` (`Contracts/IPin.h`) задаёт абстрактный вывод:
+
+[source, cpp]
+----
+#ifndef CONTRACTS_IPIN_H
+#define CONTRACTS_IPIN_H
+
+class IPin
+{
+public:
+    virtual ~IPin() = default;
+
+    virtual void Set() = 0;
+    virtual void Reset() = 0;
+    virtual void Toggle() = 0;
+};
+
+#endif
+----
+
+Шаблонный класс `Pin` (`Implementation/Pin.h`) реализует `IPin` для
+заданного порта и номера вывода:
+
+[source, cpp]
+----
+#ifndef IMPLEMENTATION_PIN_H
+#define IMPLEMENTATION_PIN_H
+
+#include "IPin.h"
+#include <cstdint>
+
+template <typename TPort, int pinNum>
+class Pin final : public IPin
+{
+public:
+    void Set() override
+    {
+        TPort::Set(std::uint32_t(1U) << pinNum);
+    }
+
+    void Reset() override
+    {
+        TPort::Reset(std::uint32_t(1U) << pinNum);
+    }
+
+    void Toggle() override
+    {
+        TPort::Toggle(std::uint32_t(1U) << pinNum);
+    }
+};
+
+#endif
+----
+
+Шаблон ожидает от `TPort` статические методы `Set`, `Reset` и `Toggle`.
+Так как сгенерированные обёртки регистров таких методов не содержат,
+добавлены адаптеры портов (через регистры `BSRR` и `ODR`):
+
+[source, cpp]
+----
+struct PortA {
+    static void Set(std::uint32_t mask)   { GPIOA::BSRR::Write(mask); }
+    static void Reset(std::uint32_t mask) { GPIOA::BSRR::Write(mask << 16); }
+    static void Toggle(std::uint32_t mask){ GPIOA::ODR::Write(GPIOA::ODR::Get() ^ mask); }
+};
+
+struct PortC {
+    static void Set(std::uint32_t mask)   { GPIOC::BSRR::Write(mask); }
+    static void Reset(std::uint32_t mask) { GPIOC::BSRR::Write(mask << 16); }
+    static void Toggle(std::uint32_t mask){ GPIOC::ODR::Write(GPIOC::ODR::Get() ^ mask); }
+};
+----
+
+=== 3.4. Задание 4. Классы Led, ILed и рефакторинг main()
+
+Интерфейс `ILed` (`Contracts/ILed.h`):
+
+[source, cpp]
+----
+#ifndef CONTRACTS_ILED_H
+#define CONTRACTS_ILED_H
+
+class ILed
+{
+public:
+    virtual void Light() = 0;
+    virtual void PutOut() = 0;
+    virtual void Toggle() = 0;
+
+    virtual ~ILed() = default;
+};
+
+#endif
+----
+
+Класс `Led` (`Implementation/Led.h`) хранит ссылку на `IPin&`:
+
+[source, cpp]
+----
+#ifndef IMPLEMENTATION_LED_H
+#define IMPLEMENTATION_LED_H
+
+#include "ILed.h"
+#include "IPin.h"
+
+class Led final : public ILed
+{
+public:
+    explicit Led(IPin& pin)
+        : pin(pin)
+    {
+    }
+
+    void Light() override  { pin.Set(); }
+    void PutOut() override { pin.Reset(); }
+    void Toggle() override { pin.Toggle(); }
+
+private:
+    IPin& pin;
+};
+
+#endif
+----
+
+В `main()` создаются объекты пинов и светодиодов, а логика режимов
+работает через интерфейс `ILed*`:
+
+[source, cpp]
+----
+#include "Pin.h"
+#include "Led.h"
+#include "rccregisters.hpp"
+#include "gpioaregisters.hpp"
+#include "gpiocregisters.hpp"
+
+// Адаптеры PortA, PortC и delay() определены выше
+
+int main()
+{
+  RCC::AHB1ENR::GPIOAEN::Enable::Set();
+  RCC::AHB1ENR::GPIOCEN::Enable::Set();
+
+  GPIOA::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER5::Output::Set();
+  GPIOC::MODER::MODER8::Output::Set();
+  GPIOC::MODER::MODER9::Output::Set();
+
+  Pin<PortA, 5> pinPA5;
+  Pin<PortC, 5> pinPC5;
+  Pin<PortC, 8> pinPC8;
+  Pin<PortC, 9> pinPC9;
+
+  Led ledPA5(pinPA5);
+  Led ledPC5(pinPC5);
+  Led ledPC8(pinPC8);
+  Led ledPC9(pinPC9);
+
+  ILed* const leds[4] = { &ledPA5, &ledPC5, &ledPC9, &ledPC8 };
+
+  for (;;)
+  {
+    // Режим «ёлочка» (~5 секунд)
+    for (int i = 0; i < 4; ++i)  { leds[i]->Light();  delay(625000); }
+    for (int i = 0; i < 4; ++i)  { leds[i]->PutOut(); delay(625000); }
+
+    // Режим «шахматка» (~5 секунд)
+    leds[0]->Light(); leds[3]->Light(); delay(1250000);
+    leds[0]->PutOut(); leds[3]->PutOut(); delay(1250000);
+    leds[1]->Light(); leds[2]->Light(); delay(1250000);
+    leds[1]->PutOut(); leds[2]->PutOut(); delay(1250000);
+  }
+}
+----
+
+В процедурном варианте `main()` был жёстко привязан к номерам выводов.
+После рефакторинга логика режимов работает только с массивом указателей
+`ILed*` и не зависит от конкретных портов.
+
+== 4. Вывод
+
+В ходе работы реализованы процедурные режимы «ёлочка» и «шахматка» с
+прямым обращением к регистрам GPIO и их чередованием примерно каждые
+5 секунд. Выполнен переход к объектно-ориентированной архитектуре:
+построена UML-диаграмма, введены интерфейсы `IPin` и `ILed`, шаблонный
+класс `Pin<TPort, pinNum>`, класс `Led` и адаптеры портов. Логика
+управления светодиодами переведена на работу с абстракциями (`ILed*`),
+что устранило жёсткую привязку к конкретным портам и номерам выводов.
+Полученные навыки — основа для дальнейшего изучения периферии STM32.
